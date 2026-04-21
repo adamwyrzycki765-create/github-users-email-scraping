@@ -8,7 +8,7 @@ This module handles reading leads from Google Sheets with:
 
 import logging
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Any, Optional
 
@@ -145,207 +145,6 @@ def validate_github_url(url: str) -> tuple[bool, str]:
     return False, "Invalid GitHub URL format"
 
 
-# =============================================================================
-# Database Operations
-# =============================================================================
-
-
-class LeadDatabase:
-    """Database for storing and tracking leads."""
-
-    def __init__(self, db_path: str = "data/leads.db"):
-        self.db_path = db_path
-
-    async def init(self) -> None:
-        """Initialize database tables."""
-        async with aiosqlite.connect(self.db_path) as db:
-            await db.execute("""
-                CREATE TABLE IF NOT EXISTS leads (
-                    no INTEGER PRIMARY KEY,
-                    user_name TEXT NOT NULL,
-                    email TEXT NOT NULL,
-                    github_url TEXT,
-                    processed INTEGER DEFAULT 0,
-                    send_attempts INTEGER DEFAULT 0,
-                    last_attempt TEXT,
-                    status TEXT DEFAULT 'pending',
-                    created_at TEXT DEFAULT CURRENT_TIMESTAMP,
-                    UNIQUE(email)
-                )
-            """)
-            await db.execute("""
-                CREATE INDEX IF NOT EXISTS idx_leads_email ON leads(email)
-            """)
-            await db.execute("""
-                CREATE INDEX IF NOT EXISTS idx_leads_status ON leads(status)
-            """)
-            await db.commit()
-
-    async def save_lead(self, lead: Lead) -> bool:
-        """Save or update a lead in the database.
-
-        Args:
-            lead: Lead to save
-
-        Returns:
-            True if lead was saved/updated, False if it already exists
-        """
-        try:
-            async with aiosqlite.connect(self.db_path) as db:
-                await db.execute(
-                    """
-                    INSERT INTO leads (no, user_name, email, github_url, processed,
-                                    send_attempts, last_attempt, status)
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-                    ON CONFLICT(email) DO NOTHING
-                    """,
-                    (
-                        lead.no,
-                        lead.user_name,
-                        lead.email,
-                        lead.github_url,
-                        1 if lead.processed else 0,
-                        lead.send_attempts,
-                        lead.last_attempt.isoformat() if lead.last_attempt else None,
-                        lead.status,
-                    ),
-                )
-                await db.commit()
-                return True
-        except Exception as e:
-            logger.error(f"Error saving lead: {e}")
-            return False
-
-    async def save_leads(self, leads: list[Lead]) -> int:
-        """Save multiple leads.
-
-        Args:
-            leads: List of leads to save
-
-        Returns:
-            Number of leads saved
-        """
-        saved = 0
-        for lead in leads:
-            if await self.save_lead(lead):
-                saved += 1
-        return saved
-
-    async def get_lead_by_email(self, email: str) -> Optional[Lead]:
-        """Get a lead by email address."""
-        async with aiosqlite.connect(self.db_path) as db:
-            db.row_factory = aiosqlite.Row
-            async with db.execute(
-                "SELECT * FROM leads WHERE email = ?", (email.lower(),)
-            ) as cursor:
-                row = await cursor.fetchone()
-                if row:
-                    return Lead.from_dict(dict(row))
-        return None
-
-    async def get_unprocessed_leads(
-        self, limit: int = 100
-    ) -> list[Lead]:
-        """Get unprocessed leads that haven't been sent."""
-        async with aiosqlite.connect(self.db_path) as db:
-            db.row_factory = aiosqlite.Row
-            async with db.execute(
-                """
-                SELECT * FROM leads
-                WHERE processed = 0 AND status IN ('pending', 'failed')
-                AND send_attempts < 3
-                ORDER BY no
-                LIMIT ?
-                """,
-                (limit,),
-            ) as cursor:
-                rows = await cursor.fetchall()
-                return [Lead.from_dict(dict(row)) for row in rows]
-
-    async def get_queued_leads(self, limit: int = 100) -> list[Lead]:
-        """Get leads that are queued for sending."""
-        async with aiosqlite.connect(self.db_path) as db:
-            db.row_factory = aiosqlite.Row
-            async with db.execute(
-                """
-                SELECT * FROM leads
-                WHERE status = 'queued'
-                ORDER BY no
-                LIMIT ?
-                """,
-                (limit,),
-            ) as cursor:
-                rows = await cursor.fetchall()
-                return [Lead.from_dict(dict(row)) for row in rows]
-
-    async def update_lead_status(
-        self, email: str, status: str, increment_attempts: bool = True
-    ) -> None:
-        """Update lead status."""
-        async with aiosqlite.connect(self.db_path) as db:
-            if increment_attempts:
-                await db.execute(
-                    """
-                    UPDATE leads
-                    SET status = ?, send_attempts = send_attempts + 1,
-                        last_attempt = ?
-                    WHERE email = ?
-                    """,
-                    (
-                        status,
-                        datetime.now().isoformat(),
-                        email.lower(),
-                    ),
-                )
-            else:
-                await db.execute(
-                    "UPDATE leads SET status = ? WHERE email = ?",
-                    (status, email.lower()),
-                )
-            await db.commit()
-
-    async def mark_lead_processed(self, email: str) -> None:
-        """Mark a lead as processed."""
-        async with aiosqlite.connect(self.db_path) as db:
-            await db.execute(
-                "UPDATE leads SET processed = 1 WHERE email = ?",
-                (email.lower(),),
-            )
-            await db.commit()
-
-    async def is_duplicate(self, email: str) -> bool:
-        """Check if email already exists in database."""
-        async with aiosqlite.connect(self.db_path) as db:
-            async with db.execute(
-                "SELECT 1 FROM leads WHERE email = ?", (email.lower(),)
-            ) as cursor:
-                return await cursor.fetchone() is not None
-
-    async def get_stats(self) -> dict[str, Any]:
-        """Get lead statistics."""
-        async with aiosqlite.connect(self.db_path) as db:
-            async with db.execute(
-                """
-                SELECT
-                    COUNT(*) as total,
-                    SUM(CASE WHEN status = 'sent' THEN 1 ELSE 0 END) as sent,
-                    SUM(CASE WHEN status = 'failed' THEN 1 ELSE 0 END) as failed,
-                    SUM(CASE WHEN status = 'pending' THEN 1 ELSE 0 END) as pending,
-                    SUM(CASE WHEN status = 'queued' THEN 1 ELSE 0 END) as queued
-                FROM leads
-                """
-            ) as cursor:
-                row = await cursor.fetchone()
-                return {
-                    "total": row[0] or 0,
-                    "sent": row[1] or 0,
-                    "failed": row[2] or 0,
-                    "pending": row[3] or 0,
-                    "queued": row[4] or 0,
-                }
-
-
-# =============================================================================
 # Google Sheets Service
 # =============================================================================
 
@@ -623,3 +422,382 @@ class GoogleSheetsService:
         except Exception as e:
             logger.error(f"Error getting stats: {e}")
             return {"total": 0, "pending": 0, "queued": 0, "sent": 0, "failed": 0}
+
+
+# =============================================================================
+# Queue Sheets Service (replaces queue.db)
+# =============================================================================
+
+
+class QueueItemSheet:
+    """Represents an email queue item stored in Sheets."""
+    id: str
+    lead_email: str
+    first_name: str
+    github_url: str
+    from_email: str
+    subject: str
+    body_html: str
+    account_id: str
+    status: str = "pending"
+    created_at: str = ""
+    sent_at: str = ""
+    error: str = ""
+
+
+class QueueSheetsService:
+    """Queue management using Google Sheets (persistent between deploys)."""
+    
+    # Sheet columns: A=id, B=lead_email, C=first_name, D=github_url, E=from_email, F=subject, G=body_html, H=account_id, I=status, J=created_at, K=sent_at, L=error
+    
+    QUEUE_SHEET_RANGE = "Queue!A:L"
+    
+    def __init__(self, credentials_file: str, spreadsheet_id: str):
+        self.credentials_file = credentials_file
+        self.spreadsheet_id = spreadsheet_id
+        self.service = None
+        self.write_service = None
+        self._queue_items: list[QueueItemSheet] = []
+    
+    async def authenticate(self, read_only: bool = True) -> None:
+        """Authenticate with Google Sheets API."""
+        creds = Credentials.from_authorized_user_info(
+            self._load_credentials(),
+            ["https://www.googleapis.com/auth/spreadsheets"] if not read_only else ["https://www.googleapis.com/auth/spreadsheets.readonly"]
+        )
+        http = AuthorizedHttp(creds)
+        self.service = build("sheets", "v4", http=http)
+        if not read_only:
+            self.write_service = self.service
+    
+    def _load_credentials(self) -> dict:
+        import json
+        with open(self.credentials_file, "r") as f:
+            return json.load(f)
+    
+    async def load_queue(self) -> list[QueueItemSheet]:
+        """Load queue from Sheets."""
+        if not self.service:
+            await self.authenticate()
+        
+        try:
+            result = self.service.spreadsheets().values().get(
+                spreadsheetId=self.spreadsheet_id, 
+                range=self.QUEUE_SHEET_RANGE
+            ).execute()
+            
+            values = result.get("values", [])
+            if not values:
+                return []
+            
+            # Skip header
+            self._queue_items = []
+            for row in values[1:]:
+                if len(row) >= 9:
+                    item = QueueItemSheet(
+                        id=row[0],
+                        lead_email=row[1],
+                        first_name=row[2],
+                        github_url=row[3] if len(row) > 3 else "",
+                        from_email=row[4] if len(row) > 4 else "",
+                        subject=row[5] if len(row) > 5 else "",
+                        body_html=row[6] if len(row) > 6 else "",
+                        account_id=row[7] if len(row) > 7 else "",
+                        status=row[8] if len(row) > 8 else "pending",
+                        created_at=row[9] if len(row) > 9 else "",
+                        sent_at=row[10] if len(row) > 10 else "",
+                        error=row[11] if len(row) > 11 else "",
+                    )
+                    self._queue_items.append(item)
+            
+            logger.info(f"Loaded {len(self._queue_items)} queue items from Sheets")
+            return self._queue_items
+            
+        except Exception as e:
+            logger.error(f"Error loading queue: {e}")
+            return []
+    
+    async def save_queue_item(self, item: QueueItemSheet) -> bool:
+        """Save a queue item to Sheets."""
+        if not self.write_service:
+            await self.authenticate(read_only=False)
+        
+        try:
+            # Append new row
+            range_name = "Queue!A:A"
+            result = self.write_service.spreadsheets().values().append(
+                spreadsheetId=self.spreadsheet_id,
+                range=range_name,
+                valueInputOption="USER_ENTERED",
+                body={"values": [[
+                    item.id,
+                    item.lead_email,
+                    item.first_name,
+                    item.github_url,
+                    item.from_email,
+                    item.subject,
+                    item.body_html,
+                    item.account_id,
+                    item.status,
+                    item.created_at,
+                    item.sent_at,
+                    item.error,
+                ]]}
+            ).execute()
+            
+            self._queue_items.append(item)
+            return True
+            
+        except Exception as e:
+            logger.error(f"Error saving queue item: {e}")
+            return False
+    
+    async def update_item_status(self, item_id: str, status: str, error: str = "") -> bool:
+        """Update queue item status in Sheets."""
+        # Find item in memory
+        for i, item in enumerate(self._queue_items):
+            if item.id == item_id:
+                item.status = status
+                item.error = error
+                if status == "sent":
+                    item.sent_at = datetime.now().isoformat()
+                
+                # Update in Sheets
+                if self.write_service:
+                    # Find row number (2 = header + index + 1 for 1-based)
+                    row_num = i + 2
+                    range_name = f"Queue!I{row_num}:L{row_num}"
+                    try:
+                        self.write_service.spreadsheets().values().update(
+                            spreadsheetId=self.spreadsheet_id,
+                            range=range_name,
+                            valueInputOption="USER_ENTERED",
+                            body={"values": [[item.status, item.sent_at, item.error]]}
+                        ).execute()
+                    except Exception as e:
+                        logger.error(f"Error updating queue item: {e}")
+                return True
+        
+        return False
+    
+    async def get_pending(self, limit: int = 10) -> list[QueueItemSheet]:
+        """Get pending queue items."""
+        pending = [item for item in self._queue_items if item.status == "pending"]
+        return pending[:limit]
+
+    async def get_counts(self) -> dict:
+        """Get queue counts by status."""
+        counts = {"pending": 0, "sent": 0, "failed": 0}
+        for item in self._queue_items:
+            if item.status in counts:
+                counts[item.status] += 1
+        return counts
+
+
+# =============================================================================
+# Sent Emails Sheets Service (replaces emails.db)
+# =============================================================================
+
+
+class SentEmailSheet:
+    """Represents a sent email stored in Sheets."""
+    lead_email: str
+    from_email: str
+    subject: str
+    body_text: str
+    message_id: str
+    account_id: str
+    status: str
+    sent_at: str
+    error: str
+
+
+class SentEmailsSheetsService:
+    """Sent email tracking using Google Sheets."""
+    
+    SENT_SHEET_RANGE = "SentEmails!A:I"
+    
+    def __init__(self, credentials_file: str, spreadsheet_id: str):
+        self.credentials_file = credentials_file
+        self.spreadsheet_id = spreadsheet_id
+        self.service = None
+        self.write_service = None
+        self._sent_emails: list[SentEmailSheet] = []
+    
+    async def authenticate(self, read_only: bool = True) -> None:
+        creds = Credentials.from_authorized_user_info(
+            self._load_credentials(),
+            ["https://www.googleapis.com/auth/spreadsheets"] if not read_only else ["https://www.googleapis.com/auth/spreadsheets.readonly"]
+        )
+        http = AuthorizedHttp(creds)
+        self.service = build("sheets", "v4", http=http)
+        if not read_only:
+            self.write_service = self.service
+    
+    def _load_credentials(self) -> dict:
+        import json
+        with open(self.credentials_file, "r") as f:
+            return json.load(f)
+    
+    async def record_sent(
+        self,
+        lead_email: str,
+        from_email: str,
+        subject: str,
+        body_text: str,
+        account_id: str,
+        message_id: str = "",
+        error_message: str = None,
+    ) -> bool:
+        """Record a sent email to Sheets."""
+        if not self.write_service:
+            await self.authenticate(read_only=False)
+        
+        status = "sent" if not error_message else "failed"
+        
+        try:
+            self.write_service.spreadsheets().values().append(
+                spreadsheetId=self.spreadsheet_id,
+                range="SentEmails!A:A",
+                valueInputOption="USER_ENTERED",
+                body={"values": [[
+                    lead_email,
+                    from_email,
+                    subject,
+                    body_text[:500] if body_text else "",
+                    message_id,
+                    account_id,
+                    status,
+                    datetime.now().isoformat(),
+                    error_message or "",
+                ]]}
+            ).execute()
+            
+            self._sent_emails.append(SentEmailSheet(
+                lead_email=lead_email,
+                from_email=from_email,
+                subject=subject,
+                body_text=body_text[:500] if body_text else "",
+                message_id=message_id,
+                account_id=account_id,
+                status=status,
+                sent_at=datetime.now().isoformat(),
+                error=error_message or "",
+            ))
+            return True
+            
+        except Exception as e:
+            logger.error(f"Error recording sent email: {e}")
+            return False
+    
+    async def is_already_sent(self, lead_email: str, from_email: str) -> bool:
+        """Check if email already sent."""
+        for email in self._sent_emails:
+            if email.lead_email == lead_email and email.from_email == from_email:
+                return True
+        return False
+    
+    async def get_daily_stats(self, date: str) -> dict:
+        """Get statistics for a specific date."""
+        sent = sum(1 for e in self._sent_emails if e.status == "sent" and date in e.sent_at)
+        failed = sum(1 for e in self._sent_emails if e.status == "failed" and date in e.sent_at)
+        return {"total": sent + failed, "sent": sent, "failed": failed}
+
+
+# =============================================================================
+# Logs Sheets Service (replaces logs.db)
+# =============================================================================
+
+
+class LogsSheetsService:
+    """Activity logging using Google Sheets."""
+    
+    LOGS_SHEET_RANGE = "Logs!A:F"
+    
+    def __init__(self, credentials_file: str, spreadsheet_id: str):
+        self.credentials_file = credentials_file
+        self.spreadsheet_id = spreadsheet_id
+        self.write_service = None
+    
+    async def authenticate(self) -> None:
+        creds = Credentials.from_authorized_user_info(
+            self._load_credentials(),
+            ["https://www.googleapis.com/auth/spreadsheets"]
+        )
+        http = AuthorizedHttp(creds)
+        self.write_service = build("sheets", "v4", http=http)
+    
+    def _load_credentials(self) -> dict:
+        import json
+        with open(self.credentials_file, "r") as f:
+            return json.load(f)
+    
+    async def log(
+        self,
+        level: str,
+        message: str,
+        account_id: str = None,
+        lead_email: str = None,
+    ) -> bool:
+        """Log an activity to Sheets."""
+        if not self.write_service:
+            await self.authenticate()
+        
+        try:
+            self.write_service.spreadsheets().values().append(
+                spreadsheetId=self.spreadsheet_id,
+                range="Logs!A:A",
+                valueInputOption="USER_ENTERED",
+                body={"values": [[
+                    datetime.now().isoformat(),
+                    level,
+                    message,
+                    account_id or "",
+                    lead_email or "",
+                    "",  # extra field
+                ]]}
+            ).execute()
+            return True
+            
+        except Exception as e:
+            logger.error(f"Error logging to Sheets: {e}")
+            return False
+    
+    async def get_logs(
+        self,
+        limit: int = 100,
+        level: str = None,
+    ) -> list[dict]:
+        """Get recent logs from Sheets."""
+        if not self.write_service:
+            await self.authenticate()
+        
+        try:
+            result = self.write_service.spreadsheets().values().get(
+                spreadsheetId=self.spreadsheet_id,
+                range=self.LOGS_SHEET_RANGE
+            ).execute()
+            
+            values = result.get("values", [])
+            if not values:
+                return []
+            
+            logs = []
+            for row in values[1:limit+1]:
+                if len(row) >= 3:
+                    log_entry = {
+                        "created_at": row[0],
+                        "level": row[1],
+                        "message": row[2],
+                        "account_id": row[3] if len(row) > 3 else "",
+                        "lead_email": row[4] if len(row) > 4 else "",
+                    }
+                    if level and log_entry["level"] != level:
+                        continue
+                    logs.append(log_entry)
+            
+            return logs
+            
+        except Exception as e:
+            logger.error(f"Error getting logs: {e}")
+            return []
